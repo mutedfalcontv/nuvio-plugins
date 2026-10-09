@@ -320,6 +320,11 @@ HttpError.prototype = Object.create(Error.prototype);
 var RETRY_STATUS = [408, 425, 429, 500, 502, 503, 504];
 var FETCH_TIMEOUT_MS = 15000;
 
+// Nyaa scrape budget: at most this many (title x query) RSS searches per call,
+// run this many at a time. Kept module-level so the tests can pin the cap.
+var MAX_NYAA_REQUESTS = 20;
+var MAX_NYAA_CONCURRENCY = 6;
+
 function withTimeout(promise, ms, url) {
   return Promise.race([
     promise,
@@ -415,6 +420,26 @@ function buildQueries(title, season, episode, absolute) {
   return deduped;
 }
 
+// Run `worker` over `items` with at most `limit` in flight, preserving result
+// order. Used to overlap the Nyaa RSS round-trips without opening them all at
+// once (a burst of 20 sockets to one host invites throttling).
+async function mapWithConcurrency(items, limit, worker) {
+  var results = new Array(items.length);
+  var next = 0;
+  async function runner() {
+    while (true) {
+      var i = next++;
+      if (i >= items.length) return;
+      results[i] = await worker(items[i], i);
+    }
+  }
+  var lanes = Math.max(1, Math.min(limit, items.length));
+  var running = [];
+  for (var r = 0; r < lanes; r++) running.push(runner());
+  await Promise.all(running);
+  return results;
+}
+
 async function getStreams(tmdbId, mediaType, season, episode) {
   try {
     if (mediaType !== "tv" && mediaType !== "series") return [];
@@ -462,55 +487,71 @@ async function getStreams(tmdbId, mediaType, season, episode) {
     }
     if (usableTitles.length === 0) usableTitles = titles.slice(0, 6);
 
+    // Build the (title, query) search plan once, bounded by the request budget.
+    // Do NOT stop at the first hit - the English TMDB title returns English-dub
+    // torrents while the romaji title returns SubsPlease/Erai; both are valid.
+    var plan = [];
+    for (var ti = 0; ti < usableTitles.length && plan.length < MAX_NYAA_REQUESTS; ti++) {
+      var queries = buildQueries(usableTitles[ti], season, episode, abs);
+      for (var qi = 0; qi < queries.length && plan.length < MAX_NYAA_REQUESTS; qi++) {
+        plan.push(queries[qi]);
+      }
+    }
+
+    // Wave 1: the English-translated anime category, all queries at once
+    // (bounded). A failing RSS call behind a 15s timeout is the unit of latency
+    // here, so overlapping them is what turns ~8 serial round-trips into ~2.
+    var englishResults = await mapWithConcurrency(plan, MAX_NYAA_CONCURRENCY, function (query) {
+      return searchNyaa(query, NYAA_CATEGORIES.ENGLISH);
+    });
+
+    // Wave 2: only the queries that came back empty fall back to the full Nyaa
+    // category set. Overlapping the survivors pays off for romaji titles filed
+    // outside 1_2.
+    var fallbackQueries = [];
+    for (var pi = 0; pi < plan.length; pi++) {
+      if (!englishResults[pi] || englishResults[pi].length === 0) fallbackQueries.push(plan[pi]);
+    }
+    var fallbackResults = await mapWithConcurrency(fallbackQueries, MAX_NYAA_CONCURRENCY, function (query) {
+      return searchNyaa(query, NYAA_CATEGORIES.ALL);
+    });
+
+    // Merge the two waves back into plan order so dedupe stays deterministic.
+    var perQuery = [];
+    var fi = 0;
+    for (var pj = 0; pj < plan.length; pj++) {
+      var hit = englishResults[pj];
+      perQuery.push((hit && hit.length) ? hit : (fallbackResults[fi++] || []));
+    }
+
     var seen = {};
     var results = [];
+    for (var pq = 0; pq < perQuery.length; pq++) {
+      var rssItems = perQuery[pq];
+      for (var ri = 0; ri < rssItems.length; ri++) {
+        var item = rssItems[ri];
+        if (seen[item.infoHash]) continue;
+        var match = matchEpisode(item.title, season, episode, abs);
+        if (!match) continue;
 
-    // Try every usable title, and for each title every candidate query. Do NOT
-    // break on the first hit — the English TMDB title returns English-dub
-    // torrents while the romaji title returns SubsPlease/Erai. Both are valid
-    // sources. Enforce a total Nyaa-request budget (each RSS call, especially
-    // a failing one behind a 15s timeout + retry, can cost seconds).
-    var MAX_NYAA_REQUESTS = 20;
-    var requestsMade = 0;
-    for (var ti = 0; ti < usableTitles.length; ti++) {
-      var queries = buildQueries(usableTitles[ti], season, episode, abs);
-      for (var qi = 0; qi < queries.length; qi++) {
-        var rssItems;
-        requestsMade++;
-        if (requestsMade > MAX_NYAA_REQUESTS) break;
-        rssItems = await searchNyaa(queries[qi], NYAA_CATEGORIES.ENGLISH);
-        if (!rssItems || rssItems.length === 0) {
-          if (++requestsMade > MAX_NYAA_REQUESTS) break;
-          rssItems = await searchNyaa(queries[qi], NYAA_CATEGORIES.ALL);
-        }
-        if (!rssItems) continue;
+        seen[item.infoHash] = true;
 
-        for (var ri = 0; ri < rssItems.length; ri++) {
-          var item = rssItems[ri];
-          if (seen[item.infoHash]) continue;
-          var match = matchEpisode(item.title, season, episode, abs);
-          if (!match) continue;
+        var quality = parseQuality(item.title);
+        var tags = detectAudioTags(item.title);
+        var magnet = buildMagnet(item.infoHash, item.title);
 
-          seen[item.infoHash] = true;
-
-          var quality = parseQuality(item.title);
-          var tags = detectAudioTags(item.title);
-          var magnet = buildMagnet(item.infoHash, item.title);
-
-          results.push({
-            title: item.title,
-            name: formatStreamName(item, quality, tags),
-            url: magnet,
-            infoHash: item.infoHash.toLowerCase(),
-            quality: quality,
-            size: item.size,
-            seeders: item.seeders,
-            provider: "Nyaa",
-            type: "tv"
-          });
-        }
+        results.push({
+          title: item.title,
+          name: formatStreamName(item, quality, tags),
+          url: magnet,
+          infoHash: item.infoHash.toLowerCase(),
+          quality: quality,
+          size: item.size,
+          seeders: item.seeders,
+          provider: "Nyaa",
+          type: "tv"
+        });
       }
-      if (requestsMade > MAX_NYAA_REQUESTS) break;
     }
 
     results.sort(function (a, b) {
@@ -809,7 +850,8 @@ async function searchNyaa(query, category) {
       headers: {
         "User-Agent": USER_AGENT,
         "Accept": "application/rss+xml, application/xml, text/xml, */*"
-      }
+      },
+      retries: 0
     });
     var xml = await resp.text();
     if (!xml || xml.length < 100) return [];

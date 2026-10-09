@@ -821,9 +821,68 @@ async function runAniListAbsolute() {
     results.some(x => /subsplease/i.test(x.title)));
 }
 
+// ------------------------------------------------- NYAA FAN-OUT (offline)
+// getStreams fans out one Nyaa RSS call per (title x query). Those calls used to
+// be awaited one after another, which is most of the 3-4s the plugin spent
+// before returning. They must overlap (bounded), and a failed RSS call must not
+// be retried, so a bad Nyaa day costs one round-trip instead of several.
+async function runFanout() {
+  function baseFetch(nyaaImpl) {
+    const titleBody = { name: "Show A", original_name: "Show A", seasons: [] };
+    const altBody = { results: [{ title: "Show B" }, { title: "Show C" }, { title: "Show D" }, { title: "Show E" }, { title: "Show F" }] };
+    const impl = function (url, init) {
+      const u = String(url);
+      if (u.indexOf("ngosang/trackerslist") !== -1)
+        return Promise.resolve({ status: 200, text: () => Promise.resolve("udp://t.example:6969/announce") });
+      if (u.indexOf("graphql.anilist.co") !== -1)
+        return Promise.resolve({ status: 200, json: () => Promise.resolve({ data: { Media: null } }) });
+      if (u.indexOf("api.themoviedb.org/3/tv/") !== -1) {
+        if (u.indexOf("/alternative_titles") !== -1)
+          return Promise.resolve({ status: 200, json: () => Promise.resolve(altBody) });
+        if (u.indexOf("/translations") !== -1)
+          return Promise.resolve({ status: 200, json: () => Promise.resolve({ translations: [] }) });
+        return Promise.resolve({ status: 200, json: () => Promise.resolve(titleBody) });
+      }
+      if (u.indexOf("nyaa.si") !== -1) return nyaaImpl(u, init);
+      return Promise.resolve({ status: 200, json: () => Promise.resolve({}), text: () => Promise.resolve("") });
+    };
+    return impl;
+  }
+
+  // Six distinct titles (1 + 5 alternates) = 6 x 3 = 18 English queries, so an
+  // uncapped fan-out would open far more than the intended budget at once.
+  let inFlight = 0, maxInFlight = 0, nyaaCalls = 0;
+  const concCtx = loadSrc(baseFetch(function () {
+    nyaaCalls++;
+    inFlight++;
+    if (inFlight > maxInFlight) maxInFlight = inFlight;
+    // Empty body: searchNyaa treats it as no results, so every query also runs
+    // its ALL-category fallback. Both waves must respect the cap.
+    return new Promise(function (resolve) {
+      setTimeout(function () { inFlight--; resolve({ status: 200, text: () => Promise.resolve("") }); }, 5);
+    });
+  }));
+
+  await concCtx.getStreams("111", "tv", 1, 8);
+  assert("Nyaa fan-out overlaps queries (max in-flight > 1)", maxInFlight >= 2);
+  assert("Nyaa fan-out is capped at MAX_NYAA_CONCURRENCY",
+    maxInFlight === concCtx.MAX_NYAA_CONCURRENCY);
+  assert("Nyaa fan-out still issued requests", nyaaCalls >= 6);
+
+  // A retryable status must fail fast: exactly one fetch per searchNyaa call.
+  let retryCalls = 0;
+  const retryCtx = loadSrc(baseFetch(function () {
+    retryCalls++;
+    return Promise.resolve({ status: 503, text: () => Promise.resolve("") });
+  }));
+  await retryCtx.searchNyaa("Show A 8", retryCtx.NYAA_CATEGORIES.ENGLISH);
+  assert("a retryable Nyaa status is fetched once, not retried", retryCalls === 1);
+}
+
 // ---------------------------------------------------------------- RUN
 runOffline()
   .then(() => runAniListAbsolute())
+  .then(() => runFanout())
   .then(() => process.env.LIVE ? runLive() : Promise.resolve())
   .then(() => {
     console.log("\n" + (failures === 0 ? "ALL TESTS PASSED" : failures + " FAILURE(S)"));
