@@ -101,6 +101,17 @@ const WRONG3_PAGE =
 const YURU_SLUG = "yuru-camp";
 const YURU_SHOW = "Yuru Camp";
 
+// Frieren: the show API lists single-digit episodes zero-padded ("01"). The
+// episode loop parses the string to an int, so a canonical-string round-trip
+// ("1" vs "01") must never reject the release.
+const FRIEREN_TMDB = "209867";
+const FRIEREN_HASH = "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD";
+const FRIEREN_SLUG = "sousou-no-frieren";
+const FRIEREN_SHOW = "Sousou no Frieren";
+const FRIEREN_PAGE =
+  '<html><head><title>' + FRIEREN_SHOW + ' downloads - SubsPlease</title></head>' +
+  '<body><table id="show-release-table" sid="620"></table></body></html>';
+
 function aniMedia(id, episodes, sequelId, sequelEpisodes) {
   var edges = [];
   if (sequelId) {
@@ -131,6 +142,17 @@ function fakeFetch(url, opts) {
           name: "The Apothecary Diaries",
           original_name: "\u85AC\u5C4B\u306E\u3072\u3068\u308A\u3054\u3068",
           seasons: [{ season_number: 0, episode_count: 51 }, { season_number: 1, episode_count: 60 }]
+        }),
+        text: () => Promise.resolve("")
+      });
+    }
+    if (url.indexOf("/" + FRIEREN_TMDB) !== -1) {
+      return Promise.resolve({
+        status: 200,
+        json: () => Promise.resolve({
+          name: FRIEREN_SHOW,
+          original_name: FRIEREN_SHOW,
+          seasons: [{ season_number: 1, episode_count: 28 }]
         }),
         text: () => Promise.resolve("")
       });
@@ -175,6 +197,9 @@ function fakeFetch(url, opts) {
     if (slug === APOTHECARY_SLUG) {
       return Promise.resolve({ status: 200, text: () => Promise.resolve(APOTHECARY_PAGE) });
     }
+    if (slug === FRIEREN_SLUG) {
+      return Promise.resolve({ status: 200, text: () => Promise.resolve(FRIEREN_PAGE) });
+    }
     return Promise.resolve({ status: 200, text: () => Promise.resolve("404 Not Found") });
   }
   // SubsPlease show API for sid 999 -> Seiin episode 02.
@@ -192,6 +217,11 @@ function fakeFetch(url, opts) {
         searchBody[APOTHECARY_SHOW + " - 50"] = { show: APOTHECARY_SHOW, episode: "50", page: APOTHECARY_SLUG };
         return Promise.resolve({ status: 200, json: () => Promise.resolve(searchBody), text: () => Promise.resolve("") });
       }
+      if (url.indexOf("Frieren") !== -1) {
+        var frierenBody = {};
+        frierenBody[FRIEREN_SHOW + " - 01"] = { show: FRIEREN_SHOW, episode: "01", page: FRIEREN_SLUG };
+        return Promise.resolve({ status: 200, json: () => Promise.resolve(frierenBody), text: () => Promise.resolve("") });
+      }
       // Substring hit on an unrelated show: must be filtered by nameMatchesShow.
       if (url.indexOf("Black") !== -1) {
         var blBody = {};
@@ -200,6 +230,16 @@ function fakeFetch(url, opts) {
       }
       // English-only titles miss: subsplease answers with an empty array.
       return Promise.resolve({ status: 200, json: () => Promise.resolve([]), text: () => Promise.resolve("") });
+    }
+    if (url.indexOf("sid=620") !== -1) {
+      var frierenEpBody = { episode: {} };
+      // Zero-padded single-digit episode, exactly as subsplease.org serves it.
+      frierenEpBody.episode[FRIEREN_SHOW + " - 01"] = {
+        show: FRIEREN_SHOW,
+        episode: "01",
+        downloads: [{ res: "1080", magnet: "magnet:?xt=urn:btih:" + FRIEREN_HASH }]
+      };
+      return Promise.resolve({ status: 200, json: () => Promise.resolve(frierenEpBody), text: () => Promise.resolve("") });
     }
     if (url.indexOf("sid=671") !== -1) {
       var apoBody = { episode: {} };
@@ -290,6 +330,15 @@ async function main() {
     apoStreams.length > 0 && apoStreams[0].name === APOTHECARY_SHOW + " - 50");
   assert("getStreams('The Apothecary Diaries' S3E2) never returns the degenerate-s3 show",
     apoStreams.every(function (s) { return s.name.indexOf(WRONG3_SHOW) === -1; }));
+
+  // ---- integration: zero-padded single-digit episode (Frieren S1E1) ----
+  const frierenStreams = await ctx.getStreams(FRIEREN_TMDB, "tv", 1, 1);
+  assert("getStreams('Sousou no Frieren' S1E1) returns a stream", frierenStreams.length > 0);
+  assert("getStreams('Sousou no Frieren' S1E1) matches the zero-padded '01' release",
+    frierenStreams.length > 0 && frierenStreams[0].name === FRIEREN_SHOW + " - 01");
+  assert("getStreams('Sousou no Frieren' S1E1) keeps its quality and magnet",
+    frierenStreams.length > 0 && frierenStreams[0].quality === "1080p" &&
+    frierenStreams[0].url.indexOf(FRIEREN_HASH) !== -1);
 
   console.log("\n" + passed + " passed, " + failed + " failed");
   process.exit(failed === 0 ? 0 : 1);

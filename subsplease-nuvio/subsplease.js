@@ -437,12 +437,13 @@ async function scrapeShowPage(slug, targetEp) {
       var item = episodes[key];
       if (!item || !item.episode || !item.downloads) continue;
 
-      // Skip non-integer episodes (65.5, 66v2, etc.)
+      // Skip non-integer episodes (65.5, 66v2, etc.). Compare numerically:
+      // SubsPlease lists single-digit episodes zero-padded ("01"), so a
+      // canonical-string round-trip would reject every such release.
       var epStr = item.episode;
       if (epStr.indexOf("-") !== -1) continue;
       var epInt = parseInt(epStr, 10);
       if (isNaN(epInt)) continue;
-      if (String(epInt) !== epStr) continue;
       if (epInt !== targetEp) continue;
 
       for (var di = 0; di < item.downloads.length; di++) {
